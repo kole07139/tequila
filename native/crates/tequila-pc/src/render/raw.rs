@@ -137,6 +137,67 @@ fn rough() -> f32 {
     })
 }
 
+/// `LARP_RR_RAW_GUARD=on` (off by default): the speckle guard of Max Ray Tracing, against white dots on rough surfaces: a ray brings a pixel at most 4
+/// times the light that the engine's own passes made of it (`soft`: 8, `firm`: 2). So many times, or none, and what is to be said of it. (By Edward
+/// Nygma, GPL-3.0-or-later.)
+fn guard_from(said: Option<&str>) -> (Option<f32>, Option<String>) {
+    let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else { return (None, None) };
+    match said.as_str() {
+        "0" | "off" => (None, None),
+        "soft" => (Some(8.0), None),
+        "1" | "on" => (Some(4.0), None),
+        "firm" => (Some(2.0), None),
+        _ => (None, Some(format!("LARP_RR_RAW_GUARD={said}: `soft`, `on`, `firm` or `off` is known; it stays off"))),
+    }
+}
+
+/// What the speckle guard measures by is the engine's result, which has the frames before in it. Where the engine writes two targets neither holds that,
+/// and the frame goes without. If that comes and goes the guard does not: it stays off until there was one target for a while.
+struct Guard {
+    times: Option<f32>,
+    /// So many frames there was one target.
+    one: u32,
+    /// So often it became two.
+    changes: u32,
+    /// What the last frame got, and how often that was said.
+    last: Option<bool>,
+    said: u32,
+}
+
+static GUARD: Mutex<Guard> = Mutex::new(Guard::new(None));
+
+impl Guard {
+    const CHANGES: u32 = 3;
+    const CALM: u32 = 600;
+
+    const fn new(times: Option<f32>) -> Guard {
+        Guard { times, one: 0, changes: 0, last: None, said: 0 }
+    }
+
+    /// What a frame gets, by whether the engine writes two targets in it.
+    fn of(&mut self, two: bool) -> Option<f32> {
+        let gets = self.next(two);
+        if self.times.is_some() && self.last.replace(gets.is_some()) != Some(gets.is_some()) && self.said < 10 {
+            self.said += 1;
+            tracing::info!("Max Ray Tracing: speckle guard {}", if gets.is_some() { "at work" } else { "steps aside: the engine writes two targets" });
+        }
+        gets
+    }
+
+    fn next(&mut self, two: bool) -> Option<f32> {
+        if two {
+            self.changes += u32::from(self.one != 0);
+            self.one = 0;
+            return None;
+        }
+        self.one = self.one.saturating_add(1);
+        if self.one >= Self::CALM {
+            self.changes = 0;
+        }
+        self.times.filter(|_| self.changes < Self::CHANGES)
+    }
+}
+
 /// The programs that say which rays are traced and which random numbers they use.
 /// `f0c9_1b4d_2578_f5bf` (material masks) intentionally stays in its usual form (0): its `REFLECTIONS` form replaced the eight IGN dither
 /// comparisons (`max(t2, t1) > ign`) with `>= 1.0`, forcing rough, worn and skin pixels that should blend with probes to trace single raw RT rays
@@ -208,10 +269,23 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
         in_pack(pack).inspect_err(|_| NOT_MADE.store(true, Relaxed))?;
         make_passes(device)
     };
-    // SAFETY: the caller's.
-    let done = there().map_err(Refused::AsItWas).and_then(|()| unsafe { raw_title::change(base) });
+    let (mut guard, why) = guard_from(of("LARP_RR_RAW_GUARD").as_deref());
+    if let Some(why) = why {
+        tracing::warn!("Max Ray Tracing: {why}");
+    }
+    let done = there().map_err(Refused::AsItWas).and_then(|()| {
+        guard = guard.filter(|_| make_guarded(device).inspect_err(|why| tracing::warn!("Max Ray Tracing: no speckle guard: {why}")).is_ok());
+        // SAFETY: the caller's.
+        unsafe { raw_title::change(base, guard.is_some()) }
+    });
     match done {
-        Ok(()) => {
+        Ok(kept) => {
+            *held(&GUARD) = Guard::new(guard.filter(|_| kept));
+            match guard {
+                Some(times) if kept => tracing::info!("Max Ray Tracing: speckle guard: a ray brings at most {times} times what the engine's own passes make of its pixel"),
+                Some(_) => tracing::warn!("Max Ray Tracing: no speckle guard: the engine keeps nothing of its frames before (LARP_TITLE_DENOISERS=0)"),
+                None => {}
+            }
             if !rr::enough_card_for_raw(super::card::memory_used().map_or(0, |[_, budget]| budget), false) {
                 rr::hold_force();
             }
@@ -510,6 +584,8 @@ fn the_last_resize_releases_expired_words_and_traces_without_another_resize() {
 
 struct Passes {
     energy: Pass,
+    /// The same with the speckle guard, if it is wanted.
+    guarded: Option<Pass>,
     layers: Pass,
     distance: Pass,
 }
@@ -521,9 +597,20 @@ fn make_passes(device: &ID3D12Device) -> Result<(), String> {
     if passes.is_none() {
         *passes = Some(Passes {
             energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 8, 4, 2, 3)?,
+            guarded: None,
             layers: Pass::with_buffers(device, include_bytes!("../../shaders/raw_layers.dxil"), 4, 2, 2, 1)?,
             distance: Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1)?,
         });
+    }
+    Ok(())
+}
+
+/// Behind [`make_passes`].
+fn make_guarded(device: &ID3D12Device) -> Result<(), String> {
+    let mut passes = held(&PASSES);
+    let passes = passes.as_mut().ok_or("no programs of ours")?;
+    if passes.guarded.is_none() {
+        passes.guarded = Some(Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy_guard.dxil"), 9, 4, 2, 3)?);
     }
     Ok(())
 }
@@ -554,6 +641,8 @@ struct Energy<'a> {
     rough: f32,
     /// What has fewer pixels alike around it keeps the engine's own (0: none).
     alike: u32,
+    /// [`Guard::of`].
+    guard: Option<f32>,
 }
 
 /// `LARP_RR_RAW_FINITE=0`: a pixel in a place without traced rays keeps an endless sample, as before. It is packed as the brightest there is: a white dot.
@@ -588,7 +677,7 @@ pub(super) fn specmv() -> bool {
 
 fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) -> Result<(), String> {
     let mut passes = held(&PASSES);
-    let pass = &mut passes.as_mut().ok_or("no programs of ours")?.energy;
+    let passes = passes.as_mut().ok_or("no programs of ours")?;
     let [first, second] = e.writes;
     let words = [
         e.size[0],
@@ -599,11 +688,17 @@ fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) 
         e.finite.into(),
         e.rough.to_bits(),
         e.alike,
+        // (Only the program with the guard has this one.)
+        e.guard.unwrap_or(0.0).to_bits(),
     ];
+    let (pass, words) = match &mut passes.guarded {
+        Some(guarded) if e.guard.is_some() => (guarded, &words[..]),
+        _ => (&mut passes.energy, &words[..8]),
+    };
     let buffers = [e.scales, e.frame, e.counted.unwrap_or(e.scales)];
     let [samples, rays, surfaces] = e.reads;
     let reads = [Some(samples), Some(rays), Some(surfaces), e.exposure];
-    written(list, [first.0, second.0], || pass.run_with(device, &Batch::new(list), &words, &reads, &e.writes, &buffers, e.size.map(|n| n.div_ceil(16))));
+    written(list, [first.0, second.0], || pass.run_with(device, &Batch::new(list), words, &reads, &e.writes, &buffers, e.size.map(|n| n.div_ceil(16))));
     Ok(())
 }
 
@@ -1043,6 +1138,7 @@ impl Recorder {
                 finite: finite_only(),
                 rough: rough(),
                 alike: alike(),
+                guard: held(&GUARD).of(outputs[0].tex.id != outputs[1].tex.id),
             };
             let mut done = Err("no list to be had".to_owned());
             let buffers = [(scales, 8), (frame, u64::from(FRAME_BYTES)), (counted.unwrap_or(0), 12)];

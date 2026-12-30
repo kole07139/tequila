@@ -295,7 +295,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **Darner** by **TrustNo1** (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later): ground-tile, skin-pack, and cloth-on-skin compute-to-copy barriers (`f474a841`, `d7210b75`, found by **thelunt** #1337 after FrameHarbor's `hustler-tattoo-fix`), disabling glass-ray decimation during DLSS Ray Reconstruction (`a89d4bf3`, `larp-game/src/lib.rs`, `render/rr.rs`, `upscaler.rs`), honoring Async Compute Off on 5 recording threads (`89a3bcb0`, `engine/threads.rs`), and streamed-memory impossible-request caller diagnostics (`56681044`, `system/streamed.rs`).
   - **Community feedback & diagnostics**: **AkiraJkr** (Mod Manager externally modified file recovery), **BIGWORM** & **Kole** (RTX 50 Streamline banner, optional DLSS 5 NR runtimes, RC release notes, first-person chord), **KellyJ** (`Triangle/Y + D-Pad Down` first-person chord), **aBlaze**, **Kobo**, **JeffMyNameIsJeff** (Version Rollback discoverability and OptiScaler + DLSS INT8 mutual exclusion), and **SoX** (long-session Native benchmarks).
 
-- **Edward Nygma** (reported in Tequila's bug reports): found, mended and measured that Native kept the list of what the reflections' rays hit in the title's memory (`rings::alone`), which slowed Max Ray Tracing down and made Dolby Atmos over HDMI drop out.
+- **Edward Nygma** (reported in Tequila's bug reports): found, mended and measured that Native kept the list of what the reflections' rays hit in the title's memory (`rings::alone`), which slowed Max Ray Tracing down and made Dolby Atmos over HDMI drop out. Under GPL-3.0-or-later: the speckle guard of Max Ray Tracing (`LARP_RR_RAW_GUARD`; `guarded` in `raw_energy.hlsl`).
 
 ## AMD Anti-Lag 2 SDK
 

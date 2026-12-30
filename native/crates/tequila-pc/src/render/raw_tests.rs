@@ -249,6 +249,7 @@ fn even_light_stays_as_bright_as_the_scales_say() {
                 finite: true,
                 rough: ROUGH,
                 alike: ALIKE,
+                guard: None,
             };
             gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
             let got = outputs.each_ref().map(|t| words(&gpu, t, size));
@@ -314,6 +315,7 @@ fn an_endless_sample_is_no_white_dot_on_any_way_out() {
             finite,
             rough: 1.0,
             alike: 0,
+            guard: None,
         };
         gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
         words(&gpu, &output, size)
@@ -402,6 +404,7 @@ fn rough_surfaces_keep_the_engines_own() {
             finite: true,
             rough,
             alike: 0,
+            guard: None,
         };
         gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
         for got in outputs.each_ref().map(|t| words(&gpu, t, size)) {
@@ -447,6 +450,7 @@ fn small_things_keep_the_engines_own() {
             finite: true,
             rough: ROUGH,
             alike,
+            guard: None,
         };
         gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
         let got = words(&gpu, &outputs[0], size);
@@ -454,6 +458,83 @@ fn small_things_keep_the_engines_own() {
             let i = i as u32;
             // (The wall's pixels right beside the bar have its edge's count, well over the least.)
             assert_eq!(word == UNTOUCHED, thin(i) && thin_kept, "{alike} {i}: {word:08x}");
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn how_much_the_speckle_guard_lets_through() {
+    for (said, times) in [(None, None), (Some(" "), None), (Some("off"), None), (Some("0"), None), (Some("soft"), Some(8.0)), (Some("1"), Some(4.0)), (Some(" ON "), Some(4.0)), (Some("firm"), Some(2.0))] {
+        assert_eq!(guard_from(said), (times, None), "{said:?}");
+    }
+    let (times, why) = guard_from(Some("hard"));
+    assert!(times.is_none() && why.is_some_and(|why| why.contains("LARP_RR_RAW_GUARD")));
+}
+
+#[test]
+fn the_speckle_guard_waits_while_the_engine_goes_between_one_target_and_two() {
+    let mut guard = Guard::new(Some(4.0));
+    // Two from the start is no change.
+    assert!((0..5).all(|_| guard.of(true).is_none()) && guard.of(false) == Some(4.0));
+    // A frame with two goes without. After the third time it stays off.
+    assert_eq!([true, false, true, false, true, false].map(|two| guard.of(two).is_some()), [false, true, false, true, false, false]);
+    assert!((2..Guard::CALM).all(|_| guard.of(false).is_none()));
+    assert_eq!(guard.of(false), Some(4.0));
+    assert_eq!(Guard::new(None).of(false), None);
+}
+
+/// Every ray brings 8.0. The pixels differ in how rough they are and in what the engine has made of them.
+#[test]
+fn a_ray_brings_no_more_than_so_many_times_the_engines_own() {
+    const EIGHT: u32 = 0x9c02_0100;
+    const PIXELS: [(u8, u32); 5] = [(0xc0, ONE), (0, ONE), (0xc0, 0), (0xc0, FOUR), (0x0f, ONE)];
+    let Some(gpu) = Gpu::get() else { return };
+    make_passes(&gpu.device).unwrap();
+    make_guarded(&gpu.device).unwrap();
+    let size = [40, 24];
+    let of = |i: usize| PIXELS[i % size[0] as usize % PIXELS.len()];
+    let all = 0..(size[0] * size[1]) as usize;
+    let samples = all_of(&gpu, size, HDR, &LIT.to_le_bytes());
+    let surfaces: Vec<[u8; 4]> = all.clone().map(|i| [0xff, 0x08, 0x80, of(i).0]).collect();
+    let surfaces = tex(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &surfaces.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let engines: Vec<[u8; 4]> = all.map(|i| of(i).1.to_le_bytes()).collect();
+    let exposure = all_of(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+    let scales = buffer(&gpu, &[2f32, 4.0].map(f32::to_le_bytes).concat());
+    let mut frame = vec![0u8; 0x1a0];
+    for (at, v) in [(0x190, 1f32), (0x90, 1.0), (0x74, 8.0)] {
+        frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let frame = buffer(&gpu, &frame);
+    let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
+    for (guard, expected) in [
+        (None, [8.0, 8.0, 8.0, 8.0, 8.0]),
+        (Some(8.0), [8.0, 8.0, 8.0, 8.0, 8.0]),
+        // Smooth, or black before: as it came. Hardly rough: a part of the way.
+        (Some(4.0), [4.0, 8.0, 8.0, 8.0, 6.09]),
+        (Some(1.0), [1.0, 8.0, 8.0, 4.0, 4.66]),
+    ] {
+        let output = tex(&gpu, size, WORDS, &engines.iter().map(|w| &w[..]).collect::<Vec<_>>());
+        let what = Energy {
+            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+            exposure: Some((&exposure, DXGI_FORMAT_R32_FLOAT)),
+            writes: [(&output, WORDS); 2],
+            scales: va(&scales),
+            frame: va(&frame),
+            counted: None,
+            size,
+            half: false,
+            finite: true,
+            rough: ROUGH,
+            alike: ALIKE,
+            guard,
+        };
+        gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
+        for (i, word) in words(&gpu, &output, size).into_iter().enumerate() {
+            let is = [0, 9, 18].map(|at| (word >> at & 511) as f32 * ((word >> 27) as f32 - 24.0).exp2());
+            let expected = expected[i % size[0] as usize % PIXELS.len()];
+            assert!(is.iter().all(|c| (c / expected - 1.0).abs() < 0.01), "{guard:?} {i}: {is:?}, not {expected}");
+            assert!(guard.is_some() || word == EIGHT);
         }
     }
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());

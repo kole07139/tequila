@@ -1950,6 +1950,8 @@ before it runs (`raw_title.rs`: seven places, all or none). It needs DLSS, Ray R
 and everything is as without it then. While Ray Reconstruction works, reflections are traced for every pixel that is drawn and reach it as they came
 (`raw.rs`); the quality of reflections stays at Ultra, and another upscaler has to wait for the next start. `LARP_RAW_SHADOWS=sun` or `1` does the same for
 shadows (`raw_shadows.rs`, form 81), from picture to picture. The programs of both are compiled before play. Nobody has yet seen the game run with either.
+`LARP_RR_RAW_GUARD=on` (off by default; `soft`, `firm`) is Edward Nygma's speckle guard: a ray brings a pixel at most 4 (8, 2) times the light that the
+engine's own passes made of it, except where a surface is smooth. The engine goes on to use its frames before then, which it does not otherwise.
 
 ## Not done yet
 

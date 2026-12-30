@@ -63,7 +63,7 @@ alone. Set `LARP_PC_LAYERED_GBUFFER=0` before launch to use the pack's shaders f
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (301)
+## Programs new or changed since `207a096c` (302)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -354,6 +354,7 @@ alone. Set `LARP_PC_LAYERED_GBUFFER=0` before launch to use the pack's shaders f
 | `pt/pt_sun_shadow.dxil` | `native/crates/tequila-pc/shaders/pt/pt_sun_shadow.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I native/crates/tequila-pc/shaders/pt -Fo pt_sun_shadow.dxil native/crates/tequila-pc/shaders/pt/pt_sun_shadow.hlsl` |
 | `raw_distance.dxil` | `native/crates/tequila-pc/shaders/raw_distance.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo raw_distance.dxil native/crates/tequila-pc/shaders/raw_distance.hlsl` |
 | `raw_energy.dxil` | `native/crates/tequila-pc/shaders/raw_energy.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo raw_energy.dxil native/crates/tequila-pc/shaders/raw_energy.hlsl` |
+| `raw_energy_guard.dxil` | `native/crates/tequila-pc/shaders/raw_energy.hlsl` | `cs_6_0` | `main` | `RR_GUARD=1` | - | `dxc -T cs_6_0 -E main -D RR_GUARD=1 -Fo raw_energy_guard.dxil native/crates/tequila-pc/shaders/raw_energy.hlsl` |
 | `rays_corners_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `corners` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E corners -Fo rays_corners_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
 | `rays_instances_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `instances` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E instances -Fo rays_instances_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
 | `rays_positions_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `positions` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E positions -Fo rays_positions_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |

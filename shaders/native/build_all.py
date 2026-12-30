@@ -48,7 +48,7 @@ PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6",
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
 CHANGED = {"clean_pair", "estimate_gather", "estimate_gather_more", "estimate_place", "fog_even", "guides", "neural", "plain",
            "programs/0e90505eff274aa4", "programs/117143a278e9a631",
-           "programs/34fb51b8a0312e82", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_distance", "raw_energy",
+           "programs/34fb51b8a0312e82", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_distance", "raw_energy", "raw_energy_guard",
            "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
            "rr_objects_take", "rr_objects_ask", "rr_objects_pair", "rr_objects_reset", "rr_objects_keep",
            "screen_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane",
@@ -163,6 +163,7 @@ def others():
     for name in ("clean", "clean_pair", "fog_even", "guides", "mask", "plain", "raw_distance", "raw_energy",
                  "raw_layers", "sampler_places", "warp_edges", "warp_field"):
         add(name, "-T cs_6_0 -E main")
+    add("raw_energy_guard", "-T cs_6_0 -E main -D RR_GUARD=1", "raw_energy")
     for entry in ("take", "ask", "pair", "reset", "keep"):
         add(f"rr_objects_{entry}", f"-T cs_6_0 -E {entry}", "rr_objects")
     add("awake", "-T cs_6_0 -E main -Qstrip_reflect")

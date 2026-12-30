@@ -2,6 +2,7 @@
 // From Tequila's crates/larp-gpu/src/rrraw/energy.rs (GPL-3.0-or-later).
 //
 //   dxc -T cs_6_0 -E main -Fo raw_energy.dxil raw_energy.hlsl
+//   dxc -T cs_6_0 -E main -D RR_GUARD=1 -Fo raw_energy_guard.dxil raw_energy.hlsl    (`LARP_RR_RAW_GUARD`, by Edward Nygma)
 uint pack_title_rgb9e5(float3 color) {
     color = float3(color.r > 0.0 ? min(color.r, 65408.0) : 0.0,
                    color.g > 0.0 ? min(color.g, 65408.0) : 0.0,
@@ -29,6 +30,10 @@ cbuffer Set : register(b0) {
     float rough_cutoff;
     /// So many of the 81 pixels around one at least face and shine as it does, or it keeps the engine's too (0: none do).
     uint min_alike;
+#ifdef RR_GUARD
+    /// A ray brings a pixel at most so many times the light that the engine's own passes made of it.
+    float guard;
+#endif
 };
 static const float max_rough_diff = 0.1;
 Texture2D<float4> samples : register(t0);
@@ -96,6 +101,20 @@ void store_sample(uint2 p, float3 rgb) {
     lit[p] = word;
     if (two != 0u) second_lit[p] = word;
 }
+
+#ifdef RR_GUARD
+/// Speckle guard, by Edward Nygma (GPL-3.0-or-later): a lone ray that finds something very bright is a white dot on a surface that is not quite
+/// smooth. What the engine made of the pixel with the frames before is still in the target, and says how bright it can be. Mirrors and clean
+/// chrome keep all they show: it begins at a roughness of 0.02 and is whole from 0.1 on.
+float3 guarded(uint2 p, float3 rgb, float roughness) {
+    uint had = lit[p];
+    float3 own = float3(had & 511u, (had >> 9u) & 511u, (had >> 18u) & 511u) * exp2(float(had >> 27u) - 24.0);
+    float most = dot(own, LUMA) * guard;
+    float y = dot(rgb, LUMA);
+    if (most > 0.0 && y > most) rgb *= lerp(1.0, most / y, smoothstep(0.02, 0.1, roughness));
+    return rgb;
+}
+#endif
 
 static float s1;
 static float s2;
@@ -430,6 +449,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         float w2_m = cnts[t] > 0.0 ? (sums[t] / cnts[t]) : w2_0;
         float w1_ratio = asfloat(tile_kept[(place.y + t) * 32u + place.x]);
         float factor = w1_ratio * (w2_0 / w2_m) * out_mul;
-        store_sample(first + uint2(0u, t), rgbs[t] * factor);
+        float3 rgb = rgbs[t] * factor;
+#ifdef RR_GUARD
+        rgb = guarded(first + uint2(0u, t), rgb, own_nr[t].w);
+#endif
+        store_sample(first + uint2(0u, t), rgb);
     }
 }

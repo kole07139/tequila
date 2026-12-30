@@ -1376,6 +1376,7 @@
 {"name": "LARP_RR_RAW_FINITE", "in": "native", "about": "LARP_RR_RAW_FINITE=0: a pixel in a place without traced rays keeps an endless sample, as before.", "value": "0"},
 {"name": "LARP_RR_RAW_GLASS", "in": "native", "about": "LARP_RR_RAW_GLASS=0: leaves the engine's glass reflection resolve untouched instead of writing raw samples into it.", "value": "0"},
 {"name": "LARP_RR_RAW_GLASS_ALBEDO", "in": "classic", "about": "Linked stages from the disk are the bytes the translator gives."},
+{"name": "LARP_RR_RAW_GUARD", "in": "native", "about": "LARP_RR_RAW_GUARD=on (off by default): the speckle guard of Max Ray Tracing, against white dots on rough surfaces: a ray brings a pixel at most 4 times the light that the engine's own passes made of it (soft: 8, firm: 2).", "value": "on"},
 {"name": "LARP_RR_RAW_GUIDES", "in": "native+classic", "about": "Tequila's thin lists do not capture the water and glass surfaces of a frame for a deferred evaluate, so its Beer boots run without the surface guide layers (LARP_RR_RAW_GUIDES=none): the raw siblings and the raw hit distance only.", "value": "none"},
 {"name": "LARP_RR_RAW_KEEP", "in": "native+classic", "about": "The keep mask this boot starts with (LARP_RR_RAW_KEEP, else the default)."},
 {"name": "LARP_RR_RAW_ROUGH", "in": "native", "about": "LARP_RR_RAW_ROUGH: a roughness between 0 and 1 (default: off / 1.0, every surface gets its raw rays)"},

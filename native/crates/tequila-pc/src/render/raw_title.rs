@@ -4,6 +4,7 @@
 //!
 //! From Tequila's `crates/larp-hle/src/rrtitle.rs`, after larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
 
+#[derive(Clone, Copy)]
 struct Site {
     what: &'static str,
     at: usize,
@@ -26,6 +27,9 @@ const SITES: [Site; 7] = [
     Site { what: "every ray is traced, none looked for in the picture first", at: 0x0359_2879, has: &[0x0f, 0x93, 0xc0], gets: &[0xb0, 0x00, 0x90] },
 ];
 
+/// Of [`SITES`] the one that has the engine begin its reflections anew in every frame.
+const ANEW: usize = 2;
+
 /// Why the title is not changed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Refused {
@@ -35,13 +39,32 @@ pub(super) enum Refused {
     InPart(String),
 }
 
-/// Changes all of [`SITES`], or none.
+/// Changes all of [`SITES`], or none. With `keep_frames` the engine goes on to use its frames before, where nothing has taken them from it yet; whether
+/// it does is what this gives.
 ///
 /// # Safety
 /// The program of the build all of this is for is mapped at `base` and nothing of it runs yet.
-pub(super) unsafe fn change(base: usize) -> Result<(), Refused> {
+pub(super) unsafe fn change(base: usize, keep_frames: bool) -> Result<bool, Refused> {
     // SAFETY: by contract; what is at each place is compared by the loader once more.
-    unsafe { change_with(base, &SITES, |at, has, gets| larp_loader::patch(at, has, gets).map_err(|e| e.to_string())) }
+    unsafe {
+        let (sites, kept) = wanted_sites(base, &SITES, ANEW, keep_frames);
+        change_with(base, &sites, |at, has, gets| larp_loader::patch(at, has, gets).map_err(|e| e.to_string())).map(|()| kept)
+    }
+}
+
+/// `sites`, without the one at `anew` if it is to stay and is as the engine has it. And whether it is left out.
+///
+/// # Safety
+/// All of `sites` can be read at `base`.
+unsafe fn wanted_sites(base: usize, sites: &[Site], anew: usize, keep_frames: bool) -> (Vec<Site>, bool) {
+    let mut sites = sites.to_vec();
+    let site = sites[anew];
+    // SAFETY: by contract.
+    let kept = keep_frames && unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.has.len()) } == site.has;
+    if kept {
+        sites.remove(anew);
+    }
+    (sites, kept)
 }
 
 /// # Safety
@@ -105,6 +128,20 @@ mod tests {
         assert!(matches!(does(&mut fails, &[2]), Err(Refused::AsItWas(_))));
         assert_eq!(fails, own);
         assert!(matches!(does(&mut fails, &[2, 3]), Err(Refused::InPart(_))));
+    }
+
+    /// (With `LARP_TITLE_DENOISERS=0` the place is changed already.)
+    #[test]
+    fn the_frames_before_stay_only_where_the_engine_still_has_them() {
+        let own = [0u8, 1, 2, 0, 3, 0];
+        let done = [0u8, 7, 8, 0, 3, 0];
+        for (memory, keep, kept) in [(&own, true, true), (&own, false, false), (&done, true, false)] {
+            // SAFETY: the two places are in `memory`.
+            let (sites, is) = unsafe { wanted_sites(memory.as_ptr() as usize, &TWO, 0, keep) };
+            assert_eq!((is, sites.len()), (kept, 2 - usize::from(kept)));
+            assert!(sites.iter().any(|s| s.what == "other"));
+        }
+        assert_eq!((SITES[ANEW].at, SITES[ANEW].what), (0x0022_AF09, "nothing of the frames before is kept"));
     }
 
     #[test]
