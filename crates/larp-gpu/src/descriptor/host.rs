@@ -3098,12 +3098,21 @@ impl HostHeap {
                     continue;
                 }
                 let key = made.get();
+                if found < 24 {
+                    let view = view_at(key as u32, (key >> 32) as u32);
+                    tracing::info!(index, key, ?view, "TEST alias pool: a slot lets go");
+                }
                 if key != 0 && key != REMADE_AWAY && view_at(key as u32, (key >> 32) as u32).is_some() {
                     self.unmake(&mut made, index);
                     queue_buffer_change(&self.changed, index, None);
                 } else {
                     self.clear_stale(&mut made, index);
                 }
+            }
+            if !clear && found < 24 {
+                let key = self.made.lock(index).get();
+                let view = view_at(key as u32, (key >> 32) as u32);
+                tracing::info!(index, key, ?view, "TEST alias pool: a slot holds");
             }
             found += 1;
         }

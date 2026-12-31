@@ -393,6 +393,9 @@ pub(crate) fn let_old_go() {
         return;
     }
     let clear = old_let_go();
+    for (n, what) in named::of(&old.heaps).into_iter().take(48).enumerate() {
+        tracing::info!(n, what, "TEST alias pool: kept before");
+    }
     let slots = crate::descriptor::let_go_of_old(&old, clear);
     let numbered = crate::memory::let_go_of_old(&old, clear);
     let scenes = crate::hudless::let_go_of_old(&old, clear);
@@ -400,6 +403,9 @@ pub(crate) fn let_old_go() {
         mb = bytes >> 20, held, slots, numbered, scenes, cleared = clear,
         "alias pool: host copies still hold the heap of a pool the title gave back; the view slots, numbers and scenes that keep some"
     );
+    for (n, what) in named::of(&old.heaps).into_iter().take(48).enumerate() {
+        tracing::info!(n, what, "TEST alias pool: kept after");
+    }
 }
 
 /// Keys from retired layouts only. As in slotfree, allow three submit
@@ -635,7 +641,10 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&POOL_HELD_KEY, heap) } {
-        Ok(()) => true,
+        Ok(()) => {
+            named::tag(resource, heap);
+            true
+        }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
@@ -664,6 +673,86 @@ fn heap_of(resource: &ID3D12Resource) -> Option<ID3D12Heap> {
     unsafe {
         resource.GetPrivateData(&POOL_HELD_KEY, &mut size, Some((&raw mut raw).cast())).ok()?;
         (!raw.is_null()).then(|| ID3D12Heap::from_raw(raw))
+    }
+}
+
+/// TEST BUILD ONLY: the live resources of each pool heap, by name.
+mod named {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicU32;
+    use windows::core::{GUID, HRESULT, IUnknown};
+
+    const KEY: GUID = GUID::from_u128(0x7d10_52be_6a43_4f0c_9e21_b7c4_18f6_03aa);
+    static LIVE: Mutex<BTreeMap<u64, (usize, String)>> = Mutex::new(BTreeMap::new());
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        pub(super) static ADDRESS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[repr(C)]
+    struct Name {
+        methods: &'static Methods,
+        refs: AtomicU32,
+        id: u64,
+    }
+    #[repr(C)]
+    struct Methods {
+        query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+    static METHODS: Methods = Methods { query, add_ref, release };
+
+    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        // SAFETY: the caller's pointers; `this` is a live `Name`.
+        unsafe {
+            if !iid.is_null() && *iid == IUnknown::IID {
+                add_ref(this);
+                *out = this;
+                return windows::Win32::Foundation::S_OK;
+            }
+            *out = std::ptr::null_mut();
+        }
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: a live `Name`.
+        unsafe { &*this.cast::<Name>() }.refs.fetch_add(1, Relaxed) + 1
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: a live `Name`.
+        let left = unsafe { &*this.cast::<Name>() }.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) - 1;
+        if left == 0 {
+            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
+            let name = unsafe { Box::from_raw(this.cast::<Name>()) };
+            LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&name.id);
+        }
+        left
+    }
+
+    pub(super) fn tag(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+        // SAFETY: a plain query.
+        let d = unsafe { resource.GetDesc() };
+        let what = format!(
+            "{:#x} dim{} {}x{}x{} mips{} fmt{} flags{:#x}",
+            ADDRESS.get(), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0
+        );
+        let id = NEXT.fetch_add(1, Relaxed);
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (heap.as_raw() as usize, what));
+        let raw = Box::into_raw(Box::new(Name { methods: &METHODS, refs: AtomicU32::new(1), id }));
+        // SAFETY: a live COM object with one reference, handed to `unknown`.
+        let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
+        // SAFETY: a live object; the interface is kept by it.
+        let _ = unsafe { resource.SetPrivateDataInterface(&KEY, &unknown) };
+    }
+
+    pub(super) fn of(heaps: &[ID3D12Heap]) -> Vec<String> {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.values().filter(|v| heaps.iter().any(|h| h.as_raw() as usize == v.0)).map(|v| v.1.clone()).collect()
     }
 }
 
@@ -786,6 +875,7 @@ fn place(
     }
     member.layout = Some(layout.id);
     let heap = layout.heaps[place.heap].clone();
+    named::ADDRESS.set(address);
     let where_ = match &place.tiles {
         Some(tiles) => Where::Tiled(heap, tiles.clone()),
         None => Where::Placed(heap, place.offset),
@@ -1520,6 +1610,8 @@ fn try_layout(
         // only for its protected members, an upper bound on the extra cost.
         let memory = crate::cardmem::fresh_figures();
         let draining = draining_alias_pool_bytes(placement, live_alias_pool_bytes(), LAST[2].load(Relaxed));
+        let planned: u64 = placed.iter().map(|there| heap_size(there).0).sum();
+        tracing::info!(planned, protected_bytes, draining, ?memory, "TEST alias pool: size with the isolation");
         if !policy.fits_isolation(memory, protected_bytes, draining) {
             tracing::warn!(
                 protected_bytes,
