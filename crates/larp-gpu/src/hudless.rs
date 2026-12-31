@@ -429,6 +429,25 @@ struct KeptScene {
 
 static KEPT_SCENES: Mutex<Vec<KeptScene>> = Mutex::new(Vec::new());
 
+/// The scenes kept in a pool the title gave back are let go
+/// (`crate::poolheap::let_old_go`; not `clear`: they are only counted): one
+/// whose list drew no output pass stays until four others came. How many
+/// were.
+pub(crate) fn let_go_of_old(old: &crate::poolheap::OldHeaps, clear: bool) -> u32 {
+    let is_old = |k: &KeptScene| old.hold(&k.scene.texture);
+    let mut kept = lock(&KEPT_SCENES);
+    if !clear {
+        return kept.iter().filter(|k| is_old(k)).count() as u32;
+    }
+    let gone: Vec<_> = kept.extract_if(.., |k| is_old(k)).map(|k| k.scene).collect();
+    drop(kept);
+    let found = gone.len() as u32;
+    if found != 0 {
+        crate::host::retire(gone);
+    }
+    found
+}
+
 /// Before HDR10's interface composite draws into `target`: the scene in it
 /// is copied.
 fn keep_scene(list: &HostList, target: This) {

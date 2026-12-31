@@ -420,10 +420,8 @@ impl Memory {
     /// view heaps' slots show the next copy given the number when they are
     /// next brought up to date, and the copy is let go by its other holders
     /// in their time.
-    fn give_back(&mut self, n: usize) {
-        let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
-            return;
-        };
+    fn give_back(&mut self, n: usize) -> Option<Numbered> {
+        let c = self.copies.get_mut(n).and_then(Option::take)?;
         for &page in &c.pages {
             if self.entry(u64::from(page)).0 == n as u32 + 1 {
                 self.empty(u64::from(page));
@@ -432,6 +430,7 @@ impl Memory {
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(c)
     }
 
     /// The pages shaders found empty since the last frame: each gets its
@@ -481,6 +480,48 @@ fn c_used(c: &Numbered, now: u64) {
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The numbers of copies in a pool the title gave back are given back
+/// (`crate::poolheap::let_old_go`; not `clear`: they are only counted): a
+/// number is otherwise kept until another copy needs one, and the
+/// directory, whose pages only ever go from empty to filled, would lead a
+/// later pool at the same addresses to the old one's bytes. How many were.
+pub(crate) fn let_go_of_old(old: &crate::poolheap::OldHeaps, clear: bool) -> u32 {
+    // (Before the lock: `forget_heap` takes it as a heap goes.)
+    let heaps = crate::descriptor::view_heaps();
+    let mut gone = Vec::new();
+    // Never wait, under the submission's lock, for a list that numbers
+    // copies: the next look finds them.
+    let Ok(mut guard) = MEMORY.try_lock() else { return 0 };
+    let Some(m) = guard.as_mut() else { return 0 };
+    let numbers: Vec<usize> = m
+        .copies
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.as_ref().is_some_and(|c| old.hold(&c.shadow.buffer)))
+        .map(|(n, _)| n)
+        .collect();
+    let found = numbers.len() as u32;
+    for n in numbers.into_iter().filter(|_| clear) {
+        let Some(c) = m.give_back(n) else { continue };
+        // The run's slot shows it until the next dispatch of such a shader,
+        // if one comes.
+        for (_, heap) in &heaps {
+            if let Some(run) = m.heaps.get_mut(&(Arc::as_ptr(heap) as usize))
+                && run.shown.get(n) == Some(&c.id)
+            {
+                heap.null_raw_uav_at(run.base + 1 + n as u32);
+                run.shown[n] = 0;
+            }
+        }
+        gone.push(c.shadow);
+    }
+    drop(guard);
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    found
 }
 
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`

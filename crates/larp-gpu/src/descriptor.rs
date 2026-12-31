@@ -239,15 +239,29 @@ pub(crate) fn let_go_of_ended() -> u32 {
     in_view_heaps(host::HostHeap::let_go_of_ended)
 }
 
-/// The sum of `f` (heap, its first title handle, their step) over the live
-/// view heaps.
-fn in_view_heaps(f: impl Fn(&host::HostHeap, u64, u64) -> u32) -> u32 {
-    let heaps: Vec<_> = VIEW_HEAPS
+/// The title's view slots that hold a host copy of a pool the title gave
+/// back let it go (`crate::poolheap::let_old_go`; not `clear`: they are
+/// only counted). Of its views, those of objects end with the object
+/// ([`unmake_reset_views`]); one of an address ends with nothing the title
+/// says, and its slot goes on showing the old buffer. How many did.
+pub(crate) fn let_go_of_old(old: &crate::poolheap::OldHeaps, clear: bool) -> u32 {
+    in_view_heaps(|heap, start, step| heap.let_go_of_old(start, step, old, clear))
+}
+
+/// The live view heaps, each with its first title handle.
+pub(crate) fn view_heaps() -> Vec<(u64, std::sync::Arc<host::HostHeap>)> {
+    VIEW_HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter_map(|(start, heap)| Some((*start, heap.upgrade()?)))
-        .collect();
+        .collect()
+}
+
+/// The sum of `f` (heap, its first title handle, their step) over the live
+/// view heaps.
+fn in_view_heaps(f: impl Fn(&host::HostHeap, u64, u64) -> u32) -> u32 {
+    let heaps = view_heaps();
     let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
     heaps.into_iter().map(|(start, heap)| f(&heap, start, step)).sum()
 }

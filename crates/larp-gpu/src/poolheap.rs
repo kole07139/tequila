@@ -59,7 +59,9 @@
 //!
 //! A placed resource holds its heap (private data), so a layout whose
 //! reservation the title freed is dropped here and its heap goes with the
-//! last resource in it.
+//! last resource in it. One resource kept is enough to hold the whole heap,
+//! 600 to 900 MB of the card: what of the layer's keeps one past the frames
+//! that could still read it is asked to let go ([`let_old_go`]).
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
@@ -161,6 +163,8 @@ struct State {
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
     reset: ResetViews,
+    /// The heaps of layouts dropped, until no host copy holds them.
+    old: Vec<Old>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
@@ -257,9 +261,145 @@ impl State {
                 }
             }
             self.reset.enqueue(layout.released.drain(), frame);
+            if !layout.heaps.is_empty() {
+                self.old.push(Old::new(layout.heaps.clone(), frame));
+                OLD_LEFT.store(true, Release);
+            }
             retired.push(layout);
         }
     }
+
+    /// The old heaps no host copy holds any more, and those looked at for
+    /// the last time, for the caller to drop outside [`STATE`].
+    fn free_heaps(&mut self) -> Vec<Old> {
+        let free = self.old.extract_if(.., |old| old.held() == 0 || old.looks == OLD_LOOKS).collect();
+        OLD_LEFT.store(!self.old.is_empty(), Release);
+        free
+    }
+}
+
+/// The heaps of a layout whose reservation the title gave back. This
+/// reference to them is dropped once it is the last, at the next submission
+/// or before the next layout is made, and after the last look in any case.
+struct Old {
+    heaps: Vec<ID3D12Heap>,
+    /// The frame the layout was dropped in.
+    since: u64,
+    /// The submissions started when the next look became due: it waits for
+    /// them to finish.
+    behind: Option<u64>,
+    looks: u32,
+}
+
+/// The first look for what still keeps an old heap comes this many frames
+/// after its layout was dropped, past [`ResetViews`]' grace, and each one
+/// after it eight times as late.
+const OLD_FRAMES: u64 = 8;
+const OLD_LOOKS: u32 = 4;
+
+impl Old {
+    fn new(heaps: Vec<ID3D12Heap>, since: u64) -> Self {
+        Self { heaps, since, behind: None, looks: 0 }
+    }
+
+    /// How many host copies hold the heaps ([`hold`]).
+    fn held(&self) -> u32 {
+        self.heaps.iter().map(|heap| crate::host::references(heap).saturating_sub(1)).sum()
+    }
+
+    /// Whether to look for what keeps them now: every submission that could
+    /// have named the old pool's resources has finished. Once for each look.
+    fn due(&mut self, frame: u64, (started, finished): (u64, u64)) -> bool {
+        if self.looks == OLD_LOOKS || frame < self.since.saturating_add(OLD_FRAMES << (3 * self.looks)) {
+            return false;
+        }
+        if finished < *self.behind.get_or_insert(started) {
+            return false;
+        }
+        self.behind = None;
+        self.looks += 1;
+        true
+    }
+
+    fn bytes(&self) -> u64 {
+        // SAFETY: plain queries of live heaps.
+        self.heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum()
+    }
+}
+
+/// Whether [`State::old`] has any: asked at every submission.
+static OLD_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// The heaps [`let_old_go`] looks for.
+pub(crate) struct OldHeaps {
+    heaps: Vec<ID3D12Heap>,
+    /// Resources asked before that lie in none of them, by address.
+    others: std::cell::RefCell<crate::host::FastSet<usize>>,
+}
+
+impl OldHeaps {
+    /// Whether `resource` was placed in one of them.
+    pub(crate) fn hold(&self, resource: &ID3D12Resource) -> bool {
+        let raw = resource.as_raw() as usize;
+        if self.others.borrow().contains(&raw) {
+            return false;
+        }
+        let there = heap_of(resource).is_some_and(|heap| self.heaps.contains(&heap));
+        if !there {
+            self.others.borrow_mut().insert(raw);
+        }
+        there
+    }
+}
+
+/// `LARP_ALIAS_OLD_LET_GO=0`: what keeps an old heap is only counted.
+fn old_let_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_ALIAS_OLD_LET_GO"))
+}
+
+/// Drops the old heaps nothing holds any more, and has the layer let go of
+/// what keeps the others once no submission can read it. The title gave
+/// that memory back, so nothing it records from there on reads it, but a
+/// title view slot shows a buffer until the title writes the slot again,
+/// `crate::memory` numbers a copy until another needs the number, and
+/// `crate::hudless` keeps a scene until its list draws the output pass: any
+/// one of them is enough to hold the heap of each pool before this one.
+///
+/// At each submission, under its lock.
+pub(crate) fn let_old_go() {
+    if !OLD_LEFT.load(Acquire) {
+        return;
+    }
+    let (frame, submissions) = (crate::frame::current(), crate::host::submissions());
+    let mut old = OldHeaps { heaps: Vec::new(), others: Default::default() };
+    let (mut bytes, mut held) = (0, 0);
+    let free = {
+        // Never wait for a layout being made on a recording thread.
+        let Ok(mut g) = STATE.try_lock() else { return };
+        let Some(s) = g.as_mut() else { return };
+        let free = s.free_heaps();
+        for o in &mut s.old {
+            if o.due(frame, submissions) {
+                bytes += o.bytes();
+                held += o.held();
+                old.heaps.extend(o.heaps.iter().cloned());
+            }
+        }
+        free
+    };
+    drop(free);
+    if old.heaps.is_empty() {
+        return;
+    }
+    let clear = old_let_go();
+    let slots = crate::descriptor::let_go_of_old(&old, clear);
+    let numbered = crate::memory::let_go_of_old(&old, clear);
+    let scenes = crate::hudless::let_go_of_old(&old, clear);
+    tracing::info!(
+        mb = bytes >> 20, held, slots, numbered, scenes, cleared = clear,
+        "alias pool: host copies still hold the heap of a pool the title gave back; the view slots, numbers and scenes that keep some"
+    );
 }
 
 /// Keys from retired layouts only. As in slotfree, allow three submit
@@ -514,6 +654,19 @@ pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
     held(&asked, size)
 }
 
+/// The heap `resource` holds ([`hold`]).
+fn heap_of(resource: &ID3D12Resource) -> Option<ID3D12Heap> {
+    let mut raw = std::ptr::null_mut::<std::ffi::c_void>();
+    let mut size = size_of_val(&raw) as u32;
+    // SAFETY: a plain query on a live object into a pointer of the size
+    // given: the interface set by `hold`, an `ID3D12Heap`, with a reference
+    // of the caller's own.
+    unsafe {
+        resource.GetPrivateData(&POOL_HELD_KEY, &mut size, Some((&raw mut raw).cast())).ok()?;
+        (!raw.is_null()).then(|| ID3D12Heap::from_raw(raw))
+    }
+}
+
 /// Whether a size query of private data ([`pooled`]) found some: the runtime
 /// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
 /// contract of a buffer too small) with a size is taken as found too.
@@ -586,6 +739,8 @@ fn place(
             // the reservation and owner after dropping and retaking STATE.
             drop(g);
             retired.clear();
+            let free = state().as_mut().map(State::free_heaps);
+            drop(free);
             g = state();
             continue;
         }
@@ -2211,6 +2366,8 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 
 #[cfg(test)]
 mod reset_tests {
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, D3D12_RESOURCE_STATE_COMMON, ID3D12Device};
+
     use super::*;
 
     #[test]
@@ -2267,6 +2424,96 @@ mod reset_tests {
         }
         assert_eq!(s.layouts.len(), 1);
         assert_eq!(s.layouts[0].id, 3);
+    }
+
+    /// A look waits for its frames and for every submission started when it
+    /// became due, and none comes after the last.
+    #[test]
+    fn an_old_heap_is_looked_at_once_its_frames_and_submissions_are_past() {
+        let mut old = Old::new(Vec::new(), 100);
+        assert!(!old.due(107, (5, 5)));
+        assert!(!old.due(108, (7, 5)));
+        assert!(!old.due(109, (9, 6)));
+        assert!(old.due(110, (9, 7)));
+        // The next one takes its own boundary, 64 frames after the drop.
+        assert!(!old.due(163, (9, 9)));
+        assert!(!old.due(164, (12, 11)));
+        assert!(old.due(165, (13, 12)));
+        for (frame, last) in [(612, false), (4196, true)] {
+            assert!(!old.due(frame - 1, (13, 13)));
+            assert!(old.due(frame, (13, 13)));
+            assert_eq!(old.looks == OLD_LOOKS, last);
+        }
+        assert!(!old.due(u64::MAX, (13, 13)));
+    }
+
+    /// An old heap nothing holds goes at once, and so does one looked at
+    /// for the last time, whatever still holds it.
+    #[test]
+    fn old_heaps_are_not_kept_past_their_last_look() {
+        let mut s = State::default();
+        s.old.push(Old::new(Vec::new(), 0));
+        assert_eq!(s.old[0].held(), 0);
+        assert_eq!(s.free_heaps().len(), 1);
+        assert!(s.old.is_empty());
+        // A layout that made no heap leaves none behind.
+        s.layouts.push(layout(1, 0));
+        s.prune(1, &[(0, PAGE)], 10, true, &mut Vec::new());
+        assert!(s.layouts.is_empty() && s.old.is_empty());
+    }
+
+    /// On a real device: a resource that holds its heap is counted and found
+    /// in it, and in no other, until it goes.
+    #[test]
+    fn a_placed_resource_is_what_holds_an_old_heap() {
+        // SAFETY: plain creations on a standalone WARP device.
+        let device = unsafe {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+            let warp = || -> windows::core::Result<Option<ID3D12Device>> {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                Ok(device)
+            };
+            warp().ok().flatten()
+        };
+        let Some(device) = device else {
+            eprintln!("no WARP device: old heap test skipped");
+            return;
+        };
+        let make = || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: PAGE as u64,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                ..Default::default()
+            };
+            let (mut heap, mut resource) = (None::<ID3D12Heap>, None::<ID3D12Resource>);
+            // SAFETY: plain creations on a live device.
+            unsafe {
+                device.CreateHeap(&desc, &mut heap).unwrap();
+                let heap = heap.as_ref().unwrap();
+                device
+                    .CreatePlacedResource(heap, 0, &buffer_desc(PAGE as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+                    .unwrap();
+            }
+            (heap.unwrap(), resource.unwrap())
+        };
+        let ((heap, kept), (other, current)) = (make(), make());
+        assert!(hold(&kept, &heap) && hold(&current, &other));
+        let old = Old::new(vec![heap], 0);
+        assert_eq!((old.held(), old.bytes()), (1, PAGE as u64));
+        let heaps = OldHeaps { heaps: old.heaps.clone(), others: Default::default() };
+        assert!(heaps.hold(&kept) && !heaps.hold(&current) && !heaps.hold(&current));
+        drop(heaps);
+        let mut s = State::default();
+        s.old.push(old);
+        assert!(s.free_heaps().is_empty(), "a copy still holds it");
+        drop(kept);
+        assert_eq!(s.free_heaps().len(), 1);
+        assert!(s.old.is_empty());
     }
 
     fn layout(id: u64, placement: u64) -> Layout {

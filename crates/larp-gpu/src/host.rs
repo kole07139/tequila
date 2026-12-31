@@ -15499,6 +15499,7 @@ impl Host {
                 tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
             }
         }
+        crate::poolheap::let_old_go();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the

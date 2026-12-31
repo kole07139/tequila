@@ -3076,6 +3076,40 @@ impl HostHeap {
             .sum()
     }
 
+    /// Every title slot that holds a host copy of one of the `old` pool
+    /// heaps lets it go (`super::let_go_of_old`). One whose view still
+    /// stands is made again at the next pass or draw, of the copy that
+    /// answers for its memory then.
+    pub(super) fn let_go_of_old(&self, start: u64, step: u64, old: &crate::poolheap::OldHeaps, clear: bool) -> u32 {
+        let shows = |index: u32| {
+            self.kept.get(index as usize).is_some_and(|k| {
+                k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| old.hold(kept))
+            })
+        };
+        let mut found = 0;
+        for index in self.kept_title.collect_all() {
+            if !shows(index) {
+                continue;
+            }
+            if clear {
+                // A recording thread could have remade it since.
+                let mut made = self.made.lock(index);
+                if !shows(index) || !crate::texevents::linger_over(start + step * u64::from(index)) {
+                    continue;
+                }
+                let key = made.get();
+                if key != 0 && key != REMADE_AWAY && view_at(key as u32, (key >> 32) as u32).is_some() {
+                    self.unmake(&mut made, index);
+                    queue_buffer_change(&self.changed, index, None);
+                } else {
+                    self.clear_stale(&mut made, index);
+                }
+            }
+            found += 1;
+        }
+        found
+    }
+
     /// Title slot `index`, found published as `key`, made null if that view
     /// has ended. The title handle here is only a registry key.
     fn clear_ended(&self, index: u32, key: u64, handle: u64) -> bool {
