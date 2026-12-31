@@ -165,9 +165,17 @@ function Leggi-Log([string]$file) {
     $flusso = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite, Delete')
     try { (New-Object IO.StreamReader($flusso)).ReadToEnd() -split "`r?`n" } finally { $flusso.Dispose() }
 }
+# L'ora dell'ultima riga. Quella del file non serve: Windows non l'aggiorna finche' il gioco lo tiene aperto.
+function Ultima-Ora([string[]]$righe) {
+    for ($i = $righe.Count - 1; $i -ge 0; $i--) {
+        if ($righe[$i] -match '^(\d{4}-\d\d-\d\dT[\d:.]+Z) ') { return [DateTime]::Parse($Matches[1], $inv, 'AdjustToUniversal') }
+    }
+    return [DateTime]::MinValue
+}
+# Il log del gioco aperto: fra quelli con questo nome, quello scritto per ultimo. (tequila-native-prepare.log e' un altro.)
 function Trova-Log {
-    Get-ChildItem (Join-Path $Prove 'Tequila-prova-133\logs') -Recurse -File -Filter '*native*.log' -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    Get-ChildItem (Join-Path $Prove 'Tequila-prova-133\logs') -Recurse -File -Filter 'tequila-native.log' -ErrorAction SilentlyContinue |
+        Sort-Object { Ultima-Ora (Leggi-Log $_.FullName) } -Descending | Select-Object -First 1
 }
 # La disposizione a piedi scritta per ultima nel log: corsa, salto, accovacciati, ricarica.
 function Disposizione([string[]]$righe) {
@@ -207,9 +215,7 @@ if (-not $Secco) {
         if (-not $log) { Di 'Non trovo il log di Tequila. Mi fermo.' 300; exit 1 }
         $righeLog = Leggi-Log $log.FullName
         # Il gioco scrive una riga almeno ogni cinque secondi: se l'ultima e' vecchia, il log e' di un'altra prova.
-        $ultima = $righeLog | Where-Object { $_ -match '^\d{4}-\d\d-\d\dT[\d:.]+Z ' } | Select-Object -Last 1
-        $eta = 9999
-        if ($ultima) { $eta = ([DateTime]::UtcNow - [DateTime]::Parse($ultima.Split(' ')[0], $inv, 'AdjustToUniversal')).TotalSeconds }
+        $eta = ([DateTime]::UtcNow - (Ultima-Ora $righeLog)).TotalSeconds
         if ($eta -gt 60) { Di 'Il gioco aperto non e'' una delle due prove dei tasti. Apri la diciassette o la quattordici.' 300; exit 1 }
         $ora = Disposizione $righeLog
         if ($ora -eq '10,6,5,7') { break }
